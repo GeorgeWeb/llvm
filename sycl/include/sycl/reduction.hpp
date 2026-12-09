@@ -1282,6 +1282,56 @@ using __sycl_reduction_kernel_info =
     std::pair</*IsAuxKernel*/ bool,
               /*KernelTag*/ __sycl_reduction_kernel_tag_type>;
 
+// A reduction kernel that a strategy reports from get_reduction_kernel_ids().
+// \p EntryPoint is the type the kernel is launched under (see
+// reduction_entry_point_t), \p IsAux tells main from aux kernels and \p Tag is
+// KernelOneWGTag/KernelMultipleWGTag when the strategy has both variants, or
+// void when it does not.
+template <typename EntryPoint, bool IsAux, typename Tag = void>
+struct reduction_registration {
+  using entry_point = EntryPoint;
+  static constexpr bool is_aux = IsAux;
+  static __sycl_reduction_kernel_tag_type tag() {
+    if constexpr (std::is_void_v<Tag>)
+      return std::nullopt;
+    else
+      return Tag{};
+  }
+};
+
+// The set of kernels one strategy registers. get_reduction_kernel_ids() builds
+// its result from this set, and run() checks that every kernel it launches is
+// in it (check_reduction_kernel_registered), so a kernel can neither be
+// launched without being looked up nor looked up under a different name than
+// it is launched with.
+template <typename... Registrations> struct reduction_registrations {
+  template <typename EntryPoint>
+  static constexpr bool contains =
+      (std::is_same_v<EntryPoint, typename Registrations::entry_point> || ...);
+
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_kernel_ids() {
+    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
+        {get_kernel_id<typename Registrations::entry_point>(),
+         std::make_pair(Registrations::is_aux, Registrations::tag())}...};
+    return Map;
+  }
+};
+
+// Called by run() next to each kernel launch. \p EntryPoint is spelled from
+// the types run() actually uses, whereas \p Registered is spelled from the
+// types get_reduction_kernel_ids() uses, so the two cannot drift apart
+// unnoticed: if the lookup would not find the kernel that is launched, this
+// fails to compile.
+template <typename Registered, typename EntryPoint>
+constexpr void check_reduction_kernel_registered() {
+  static_assert(Registered::template contains<EntryPoint>,
+                "This reduction kernel is not reported by the strategy's "
+                "get_reduction_kernel_ids(), so its work-group size cannot be "
+                "queried. Keep the strategy's registered_kernels in sync with "
+                "the kernels run() launches.");
+}
+
 // Implementations.
 
 template <reduction::strategy> struct NDRangeReduction;
@@ -1347,21 +1397,30 @@ struct NDRangeReduction<reduction::strategy::local_atomic_and_atomic_cross_wg> {
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
-    static_assert(Reduction::has_identity,
-                  "Identityless reductions are not supported by the "
-                  "local_atomic_and_atomic_cross_wg strategy.");
+  struct registered_kernel_types {
     using OutType = accessor<typename Reduction::result_type>;
-
     using Name =
         get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                     KernelType, Strategy, Reduction, OutType>;
+  };
 
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-         std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-    return Map;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<reduction_registration<
+      reduction_entry_point_t<
+          KernelName, typename registered_kernel_types<
+                          KernelName, KernelType, Dims, Reduction>::Name>,
+      /*IsAux*/ false>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    static_assert(Reduction::has_identity,
+                  "Identityless reductions are not supported by the "
+                  "local_atomic_and_atomic_cross_wg strategy.");
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -1388,6 +1447,9 @@ struct NDRangeReduction<reduction::strategy::local_atomic_and_atomic_cross_wg> {
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                       KernelType, Strategy, Reduction, OutType>;
       RedName Krn{Out, GroupSum, KernelFunc};
+      check_reduction_kernel_registered<
+          registered_kernels<KernelName, KernelType, Dims, Reduction>,
+          reduction_entry_point_t<KernelName, RedName>>();
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
     });
@@ -1507,43 +1569,73 @@ struct NDRangeReduction<
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
+  struct registered_kernel_types {
+    using OutType = decltype(std::declval<Reduction>().getUserRedVarAccess(
+        std::declval<handler &>()));
+    using PartialSumsType = decltype(accessor(
+        std::declval<Reduction>().getTempBuffer(std::declval<size_t>(),
+                                                std::declval<handler &>()),
+        std::declval<handler &>(), sycl::read_write, sycl::no_init));
+
+    // The groups counter accessor differs between the two device kinds that
+    // run() distinguishes at run time, so there is one kernel per counter type.
+    using CounterIntegratedType =
+        decltype(std::declval<Reduction>()
+                     .getReadWriteAccessorToInitializedGroupsCounter(
+                         std::declval<handler &>()));
+    using CounterDiscreteType =
+        decltype(std::declval<Reduction>().getGroupsCounterAccDiscrete(
+            std::declval<handler &>()));
+
+    template <typename CounterType>
+    using Name = get_reduction_kernel_name_t<
+        reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
+        OutType, PartialSumsType, CounterType>;
+  };
+
+  // The main kernel registration for one counter accessor type.
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction, typename CounterType>
+  using registration = reduction_registration<
+      reduction_entry_point_t<
+          KernelName,
+          typename registered_kernel_types<KernelName, KernelType, Dims,
+                                           Reduction>::template Name<
+              CounterType>>,
+      /*IsAux*/ false>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<
+      registration<KernelName, KernelType, Dims, Reduction,
+                   typename registered_kernel_types<
+                       KernelName, KernelType, Dims,
+                       Reduction>::CounterIntegratedType>,
+      registration<KernelName, KernelType, Dims, Reduction,
+                   typename registered_kernel_types<
+                       KernelName, KernelType, Dims,
+                       Reduction>::CounterDiscreteType>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
   static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
   get_reduction_kernel_ids(handler &CGH, Reduction &) {
     static_assert(Reduction::has_identity,
                   "Identityless reductions are not supported by the "
                   "group_reduce_and_last_wg_detection strategy.");
-    using OutAccType =
-        decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-    using PartialSumsAccType = decltype(accessor(
-        std::declval<Reduction>().getTempBuffer(std::declval<size_t>(), CGH),
-        CGH, sycl::read_write, sycl::no_init));
-
-    if (auto device = getDeviceFromHandler(CGH);
-        device.get_info<info::device::host_unified_memory>() ||
-        !device.has(aspect::usm_device_allocations)) {
-      using PredAccType =
-          decltype(std::declval<Reduction>()
-                       .getReadWriteAccessorToInitializedGroupsCounter(CGH));
-      using Name = get_reduction_kernel_name_t<
-          reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          OutAccType, PartialSumsAccType, PredAccType>;
-
-      std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-          {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-           std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-      return Map;
-    } else {
-      using PredAccType =
-          decltype(std::declval<Reduction>().getGroupsCounterAccDiscrete(CGH));
-      using Name = get_reduction_kernel_name_t<
-          reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          OutAccType, PartialSumsAccType, PredAccType>;
-
-      std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-          {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-           std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-      return Map;
-    }
+    using Types =
+        registered_kernel_types<KernelName, KernelType, Dims, Reduction>;
+    // Same device test as in run(), which picks the counter accessor.
+    auto device = getDeviceFromHandler(CGH);
+    if (device.get_info<info::device::host_unified_memory>() ||
+        !device.has(aspect::usm_device_allocations))
+      return reduction_registrations<
+          registration<KernelName, KernelType, Dims, Reduction,
+                       typename Types::CounterIntegratedType>>::
+          get_kernel_ids();
+    return reduction_registrations<
+        registration<KernelName, KernelType, Dims, Reduction,
+                     typename Types::CounterDiscreteType>>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -1572,6 +1664,9 @@ struct NDRangeReduction<
       Name Krn(Out, PartialSums, NWorkGroupsFinished,
                DoReducePartialSumsInLastWG, IsUpdateOfUserVar, NWorkGroups,
                WGSize, KernelFunc);
+      check_reduction_kernel_registered<
+          registered_kernels<KernelName, KernelType, Dims, Reduction>,
+          reduction_entry_point_t<KernelName, Name>>();
       CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
           NDRange, Properties, Krn);
     };
@@ -1805,36 +1900,46 @@ template <> struct NDRangeReduction<reduction::strategy::range_basic> {
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
-
+  struct registered_kernel_types {
     // If reduction has an identity and is not USM, the reducer element is just
     // a thin wrapper around the result type so the partial sum will use the
     // output memory if NWorkGroups == 1. Otherwise, we need to make sure the
     // right output buffer is written in case NWorkGroups == 1.
-    constexpr bool UsePartialSumForOutput =
+    static constexpr bool UsePartialSumForOutput =
         !Reduction::is_usm && Reduction::has_identity;
 
     using PartialSumsType =
         decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
+            std::declval<size_t>(), std::declval<handler &>()));
     using OutType = std::conditional_t<
         UsePartialSumForOutput, PartialSumsType,
-        decltype(std::declval<Reduction>().getUserRedVarAccess(CGH))>;
+        decltype(std::declval<Reduction>().getUserRedVarAccess(
+            std::declval<handler &>()))>;
 
     using PredicateType =
         decltype(std::declval<Reduction>()
-                     .getReadWriteAccessorToInitializedGroupsCounter(CGH));
+                     .getReadWriteAccessorToInitializedGroupsCounter(
+                         std::declval<handler &>()));
 
-    using Name =
-        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, OutType,
-                                    PartialSumsType, PredicateType>;
+    using Name = get_reduction_kernel_name_t<
+        reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
+        OutType, PartialSumsType, PredicateType>;
+  };
 
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-         std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-    return Map;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<reduction_registration<
+      reduction_entry_point_t<
+          KernelName, typename registered_kernel_types<
+                          KernelName, KernelType, Dims, Reduction>::Name>,
+      /*IsAux*/ false>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -1885,6 +1990,9 @@ template <> struct NDRangeReduction<reduction::strategy::range_basic> {
     RedName Krn(Out, PartialSums, NWorkGroupsFinished, IdentityContainer, BOp,
                 LocalReds, DoReducePartialSumsInLastWG, IsUpdateOfUserVar,
                 NWorkGroups, WGSize, KernelFunc);
+    check_reduction_kernel_registered<
+        registered_kernels<KernelName, KernelType, Dims, Reduction>,
+        reduction_entry_point_t<KernelName, RedName>>();
     CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
         NDRange, Properties, Krn);
   }
@@ -1934,20 +2042,30 @@ struct NDRangeReduction<reduction::strategy::group_reduce_and_atomic_cross_wg> {
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
-    static_assert(Reduction::has_identity,
-                  "Identityless reductions are not supported by the "
-                  "group_reduce_and_atomic_cross_wg strategy.");
+  struct registered_kernel_types {
     using OutType = accessor<typename Reduction::result_type>;
-
     using Name =
         get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                     KernelType, Strategy, Reduction, OutType>;
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-         std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-    return Map;
+  };
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<reduction_registration<
+      reduction_entry_point_t<
+          KernelName, typename registered_kernel_types<
+                          KernelName, KernelType, Dims, Reduction>::Name>,
+      /*IsAux*/ false>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    static_assert(Reduction::has_identity,
+                  "Identityless reductions are not supported by the "
+                  "group_reduce_and_atomic_cross_wg strategy.");
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -1970,6 +2088,9 @@ struct NDRangeReduction<reduction::strategy::group_reduce_and_atomic_cross_wg> {
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                       KernelType, Strategy, Reduction, OutType>;
       RedName Krn(Out, KernelFunc);
+      check_reduction_kernel_registered<
+          registered_kernels<KernelName, KernelType, Dims, Reduction>,
+          reduction_entry_point_t<KernelName, RedName>>();
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
     });
@@ -2046,17 +2167,27 @@ struct NDRangeReduction<
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
+  struct registered_kernel_types {
     using OutType = accessor<typename Reduction::result_type>;
-
     using Name =
         get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                     KernelType, Strategy, Reduction, OutType>;
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-         std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)}};
-    return Map;
+  };
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<reduction_registration<
+      reduction_entry_point_t<
+          KernelName, typename registered_kernel_types<
+                          KernelName, KernelType, Dims, Reduction>::Name>,
+      /*IsAux*/ false>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -2085,6 +2216,9 @@ struct NDRangeReduction<
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                       KernelType, Strategy, Reduction, OutType>;
       RedName Krn{Out, LocalReds, KernelFunc};
+      check_reduction_kernel_registered<
+          registered_kernels<KernelName, KernelType, Dims, Reduction>,
+          reduction_entry_point_t<KernelName, RedName>>();
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
     });
@@ -2188,20 +2322,19 @@ struct NDRangeReduction<
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
+  struct registered_kernel_types {
     // Main kernel
     using OutType =
         decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
+            std::declval<size_t>(), std::declval<handler &>()));
 
     // Aux kernel
     using AuxOutType =
         decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
+            std::declval<size_t>(), std::declval<handler &>()));
     using AuxInType =
         decltype(std::declval<Reduction>().getReadAccToPreviousPartialReds(
-            CGH));
+            std::declval<handler &>()));
 
     using Name =
         get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
@@ -2210,13 +2343,29 @@ struct NDRangeReduction<
         get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
                                     KernelType, Strategy, Reduction, AuxOutType,
                                     AuxInType>;
+  };
 
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {get_kernel_id<reduction_entry_point_t<KernelName, Name>>(),
-         std::make_pair(/*IsAuxKernel*/ false, /*KernelTag*/ std::nullopt)},
-        {get_kernel_id<reduction_entry_point_t<KernelName, AuxName>>(),
-         std::make_pair(/*IsAuxKernel*/ true, /*KernelTag*/ std::nullopt)}};
-    return Map;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<
+      reduction_registration<
+          reduction_entry_point_t<
+              KernelName, typename registered_kernel_types<
+                              KernelName, KernelType, Dims, Reduction>::Name>,
+          /*IsAux*/ false>,
+      reduction_registration<
+          reduction_entry_point_t<
+              KernelName,
+              typename registered_kernel_types<KernelName, KernelType, Dims,
+                                               Reduction>::AuxName>,
+          /*IsAux*/ true>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -2259,6 +2408,9 @@ struct NDRangeReduction<
                                              Dims, KernelType, Strategy,
                                              Reduction, decltype(Out)>;
     Name Krn(Out, IsUpdateOfUserVar, KernelFunc);
+    check_reduction_kernel_registered<
+        registered_kernels<KernelName, KernelType, Dims, Reduction>,
+        reduction_entry_point_t<KernelName, Name>>();
     CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
         NDRange, Properties, Krn);
 
@@ -2309,6 +2461,9 @@ struct NDRangeReduction<
         range<1> GlobalRange = {HasUniformWG ? NWorkItems
                                              : NWorkGroups * WGSize};
         nd_range<1> Range{GlobalRange, range<1>(WGSize)};
+        check_reduction_kernel_registered<
+            registered_kernels<KernelName, KernelType, Dims, Reduction>,
+            reduction_entry_point_t<KernelName, Name>>();
         AuxHandler.parallel_for<reduction_entry_point_t<KernelName, Name>>(
             Range, Krn);
         NWorkItems = NWorkGroups;
@@ -2481,70 +2636,70 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
 
   template <typename KernelName, typename KernelType, int Dims,
             typename Reduction>
+  struct registered_kernel_types {
+    // The output accessor depends on whether there is one work-group or more.
+    using OutTypeOneWG = decltype(std::declval<Reduction>().getUserRedVarAccess(
+        std::declval<handler &>()));
+    using OutTypeMultipleWG =
+        decltype(std::declval<Reduction>().getWriteAccForPartialReds(
+            std::declval<size_t>(), std::declval<handler &>()));
+    // The aux kernels also read the partial sums of the previous kernel.
+    using InType =
+        decltype(std::declval<Reduction>().getReadAccToPreviousPartialReds(
+            std::declval<handler &>()));
+
+    template <typename Tag, typename OutType>
+    using Main = reduction_registration<
+        reduction_entry_point_t<
+            KernelName,
+            get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                        KernelType, Strategy, Reduction, Tag,
+                                        OutType>>,
+        /*IsAux*/ false, Tag>;
+    template <typename Tag, typename OutType>
+    using Aux = reduction_registration<
+        reduction_entry_point_t<
+            KernelName,
+            get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
+                                        KernelType, Strategy, Reduction, Tag,
+                                        OutType, InType>>,
+        /*IsAux*/ true, Tag>;
+  };
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using registered_kernels = reduction_registrations<
+      typename registered_kernel_types<KernelName, KernelType, Dims,
+                                       Reduction>::
+          template Main<KernelOneWGTag,
+                        typename registered_kernel_types<
+                            KernelName, KernelType, Dims,
+                            Reduction>::OutTypeOneWG>,
+      typename registered_kernel_types<KernelName, KernelType, Dims,
+                                       Reduction>::
+          template Main<KernelMultipleWGTag,
+                        typename registered_kernel_types<
+                            KernelName, KernelType, Dims,
+                            Reduction>::OutTypeMultipleWG>,
+      typename registered_kernel_types<KernelName, KernelType, Dims,
+                                       Reduction>::
+          template Aux<KernelOneWGTag,
+                       typename registered_kernel_types<
+                           KernelName, KernelType, Dims,
+                           Reduction>::OutTypeOneWG>,
+      typename registered_kernel_types<KernelName, KernelType, Dims,
+                                       Reduction>::
+          template Aux<KernelMultipleWGTag,
+                       typename registered_kernel_types<
+                           KernelName, KernelType, Dims,
+                           Reduction>::OutTypeMultipleWG>>;
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
   static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids(handler &CGH, Reduction &) {
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map;
-
-    // For MainKrn
-    {
-      using OutTypeOneWG =
-          decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-      using OutTypeMultipleWG =
-          decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-              std::declval<size_t>(), CGH));
-
-      using NameOneWG =
-          get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelOneWGTag, OutTypeOneWG>;
-
-      using NameMultipleWG =
-          get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelMultipleWGTag, OutTypeMultipleWG>;
-
-      auto KernelIdOneWG =
-          get_kernel_id<reduction_entry_point_t<KernelName, NameOneWG>>();
-      auto KernelIdMultipleWG =
-          get_kernel_id<reduction_entry_point_t<KernelName, NameMultipleWG>>();
-      Map.emplace(KernelIdOneWG,
-                  std::make_pair(/*IsAuxKernel*/ false, KernelOneWGTag{}));
-      Map.emplace(KernelIdMultipleWG,
-                  std::make_pair(/*IsAuxKernel*/ false, KernelMultipleWGTag{}));
-    }
-
-    // For AuxKrn
-    {
-      using OutTypeOneWG =
-          decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-      using OutTypeMultipleWG =
-          decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-              std::declval<size_t>(), CGH));
-
-      using InType =
-          decltype(std::declval<Reduction>().getReadAccToPreviousPartialReds(
-              CGH));
-
-      using NameOneWG =
-          get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelOneWGTag, OutTypeOneWG, InType>;
-
-      using NameMultipleWG = get_reduction_kernel_name_t<
-          reduction::AuxKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          KernelMultipleWGTag, OutTypeMultipleWG, InType>;
-
-      auto KernelIdOneWG =
-          get_kernel_id<reduction_entry_point_t<KernelName, NameOneWG>>();
-      auto KernelIdMultipleWG =
-          get_kernel_id<reduction_entry_point_t<KernelName, NameMultipleWG>>();
-      Map.emplace(KernelIdOneWG,
-                  std::make_pair(/*IsAuxKernel*/ true, KernelOneWGTag{}));
-      Map.emplace(KernelIdMultipleWG,
-                  std::make_pair(/*IsAuxKernel*/ true, KernelMultipleWGTag{}));
-    }
-
-    return Map;
+  get_reduction_kernel_ids(handler &, Reduction &) {
+    return registered_kernels<KernelName, KernelType, Dims,
+                              Reduction>::get_kernel_ids();
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -2605,6 +2760,9 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
                                       KernelTagType, decltype(Out)>;
       Name Krn(Out, IdentityContainer, BOp, LocalReds, IsUpdateOfUserVar,
                KernelFunc);
+      check_reduction_kernel_registered<
+          registered_kernels<KernelName, KernelType, Dims, Reduction>,
+          reduction_entry_point_t<KernelName, Name>>();
       CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
           NDRange, Properties, Krn);
     };
@@ -2675,6 +2833,9 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
           range<1> GlobalRange = {UniformPow2WG ? NWorkItems
                                                 : NWorkGroups * WGSize};
           nd_range<1> Range{GlobalRange, range<1>(WGSize)};
+          check_reduction_kernel_registered<
+              registered_kernels<KernelName, KernelType, Dims, Reduction>,
+              reduction_entry_point_t<KernelName, Name>>();
           AuxHandler.parallel_for<reduction_entry_point_t<KernelName, Name>>(
               Range, Krn);
           NWorkItems = NWorkGroups;
@@ -3018,60 +3179,7 @@ template <typename KernelName, typename KernelType, int Dims,
 void reduCGFuncMulti(handler &CGH, KernelType KernelFunc,
                      const nd_range<Dims> &Range, PropertiesT Properties,
                      std::tuple<Reductions...> &ReduTuple,
-                     std::index_sequence<Is...> ReduIndices) {
-  size_t WGSize = Range.get_local_range().size();
-
-  // Split reduction sequence into two:
-  // 1) Scalar reductions
-  // 2) Array reductions
-  // This allows us to reuse the existing implementation for scalar reductions
-  // and introduce a new implementation for array reductions. Longer term it
-  // may make sense to generalize the code such that each phase below applies
-  // to all available reduction implementations -- today all reduction classes
-  // use the same privatization-based approach, so this is unnecessary.
-  IsScalarReduction ScalarPredicate;
-  auto ScalarIs = filterSequence<Reductions...>(ScalarPredicate, ReduIndices);
-
-  IsArrayReduction ArrayPredicate;
-  auto ArrayIs = filterSequence<Reductions...>(ArrayPredicate, ReduIndices);
-
-  auto LocalAccsTuple = makeReduTupleT(
-      local_accessor<typename Reductions::reducer_element_type, 1>{WGSize,
-                                                                   CGH}...);
-
-  // The type of the Out "accessor" differs between scenarios when there is just
-  // one WorkGroup and when there are multiple. Use this lambda to write the
-  // code just once.
-  auto Rest = [&](auto KernelTag, auto OutAccsTuple) {
-    auto IdentitiesTuple =
-        makeReduTupleT(std::get<Is>(ReduTuple).getIdentityContainer()...);
-    auto BOPsTuple =
-        makeReduTupleT(std::get<Is>(ReduTuple).getBinaryOperation()...);
-    std::array InitToIdentityProps{
-        std::get<Is>(ReduTuple).initializeToIdentity()...};
-
-    using Name = get_reduction_kernel_name_t<
-        reduction::MainKrn, KernelName, Dims, KernelType,
-        reduction::strategy::multi,
-        std::remove_reference_t<decltype(ReduTuple)>,
-        std::remove_reference_t<decltype(ReduIndices)>, decltype(OutAccsTuple),
-        decltype(LocalAccsTuple), decltype(IdentitiesTuple),
-        decltype(BOPsTuple), decltype(ScalarIs), decltype(ArrayIs),
-        decltype(InitToIdentityProps), decltype(KernelTag)>;
-    Name Krn(OutAccsTuple, LocalAccsTuple, IdentitiesTuple, BOPsTuple, ScalarIs,
-             ArrayIs, InitToIdentityProps, KernelFunc);
-    CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
-        Range, Properties, Krn);
-  };
-
-  size_t NWorkGroups = Range.get_group_range().size();
-  if (NWorkGroups == 1)
-    Rest(KernelOneWGTag{},
-         createReduOutAccs<true>(NWorkGroups, CGH, ReduTuple, ReduIndices));
-  else
-    Rest(KernelMultipleWGTag{},
-         createReduOutAccs<false>(NWorkGroups, CGH, ReduTuple, ReduIndices));
-}
+                     std::index_sequence<Is...> ReduIndices);
 
 // TODO: Is this still needed?
 template <typename... Reductions, size_t... Is>
@@ -3295,59 +3403,82 @@ template <> struct NDRangeReduction<reduction::strategy::multi> {
   static constexpr bool has_num_work_groups_tag() { return true; }
 
   template <typename KernelName, typename KernelType, int Dims,
-            typename... Reductions, size_t... Is>
-  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
-  get_reduction_kernel_ids_impl(
-      handler &CGH, [[maybe_unused]] std::tuple<Reductions...> &ReduTuple,
-      [[maybe_unused]] std::index_sequence<Is...> ReduIndices) {
-    using ScalarIsT = decltype(filterSequence<Reductions...>(
-        std::declval<IsScalarReduction>(), ReduIndices));
+            typename ReduTuple, typename ReduIndices>
+  struct registered_kernel_types;
 
+  template <typename KernelName, typename KernelType, int Dims,
+            typename... Reductions, size_t... Is>
+  struct registered_kernel_types<KernelName, KernelType, Dims,
+                                 std::tuple<Reductions...>,
+                                 std::index_sequence<Is...>> {
+    using ReduTuple = std::tuple<Reductions...>;
+    using ReduIndices = std::index_sequence<Is...>;
+
+    using ScalarIsT = decltype(filterSequence<Reductions...>(
+        std::declval<IsScalarReduction>(), ReduIndices{}));
     using ArrayIsT = decltype(filterSequence<Reductions...>(
-        std::declval<IsArrayReduction>(), ReduIndices));
+        std::declval<IsArrayReduction>(), ReduIndices{}));
 
     using LocalAccsTupleT = decltype(makeReduTupleT(
         local_accessor<typename Reductions::reducer_element_type, 1>{
-            std::declval<size_t>(), CGH}...));
-
+            std::declval<size_t>(), std::declval<handler &>()}...));
     using IdentitiesTupleT = decltype(makeReduTupleT(
-        std::get<Is>(ReduTuple).getIdentityContainer()...));
+        std::get<Is>(std::declval<ReduTuple &>()).getIdentityContainer()...));
     using BOPsTupleT = decltype(makeReduTupleT(
-        std::get<Is>(ReduTuple).getBinaryOperation()...));
-    using InitToIdentityPropsT =
-        decltype(std::array{std::get<Is>(ReduTuple).initializeToIdentity()...});
+        std::get<Is>(std::declval<ReduTuple &>()).getBinaryOperation()...));
+    using InitToIdentityPropsT = decltype(std::array{
+        std::get<Is>(std::declval<ReduTuple &>()).initializeToIdentity()...});
 
+    // The output accessors depend on whether there is one work-group or more.
     using OutAccsTypeOneWG = decltype(createReduOutAccs<true>(
-        std::declval<size_t>(), CGH, ReduTuple, ReduIndices));
+        std::declval<size_t>(), std::declval<handler &>(),
+        std::declval<ReduTuple &>(), ReduIndices{}));
     using OutAccsTypeMultipleWG = decltype(createReduOutAccs<false>(
-        std::declval<size_t>(), CGH, ReduTuple, ReduIndices));
+        std::declval<size_t>(), std::declval<handler &>(),
+        std::declval<ReduTuple &>(), ReduIndices{}));
 
-    using NameOneWG = get_reduction_kernel_name_t<
-        reduction::MainKrn, KernelName, Dims, KernelType, Strategy,
-        std::remove_reference_t<decltype(ReduTuple)>,
-        std::remove_reference_t<decltype(ReduIndices)>, OutAccsTypeOneWG,
+    template <typename OutAccsTupleT, typename Tag>
+    using Name = get_reduction_kernel_name_t<
+        reduction::MainKrn, KernelName, Dims, KernelType,
+        reduction::strategy::multi, ReduTuple, ReduIndices, OutAccsTupleT,
         LocalAccsTupleT, IdentitiesTupleT, BOPsTupleT, ScalarIsT, ArrayIsT,
-        InitToIdentityPropsT, KernelOneWGTag>;
+        InitToIdentityPropsT, Tag>;
+  };
 
-    using NameMultipleWG = get_reduction_kernel_name_t<
-        reduction::MainKrn, KernelName, Dims, KernelType, Strategy,
-        std::remove_reference_t<decltype(ReduTuple)>,
-        std::remove_reference_t<decltype(ReduIndices)>, OutAccsTypeMultipleWG,
-        LocalAccsTupleT, IdentitiesTupleT, BOPsTupleT, ScalarIsT, ArrayIsT,
-        InitToIdentityPropsT, KernelMultipleWGTag>;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename ReduTuple, typename ReduIndices, typename OutAccsTupleT,
+            typename Tag>
+  using registration = reduction_registration<
+      reduction_entry_point_t<
+          KernelName, typename registered_kernel_types<
+                          KernelName, KernelType, Dims, ReduTuple,
+                          ReduIndices>::template Name<OutAccsTupleT, Tag>>,
+      /*IsAux*/ false, Tag>;
 
-    auto KernelIdOneWG =
-        get_kernel_id<reduction_entry_point_t<KernelName, NameOneWG>>();
-    auto KernelIdMultipleWG =
-        get_kernel_id<reduction_entry_point_t<KernelName, NameMultipleWG>>();
+  // TODO: These are only for the Main kernels; Add Aux if needed in future.
+  template <typename KernelName, typename KernelType, int Dims,
+            typename ReduTuple, typename ReduIndices>
+  using registered_kernels = reduction_registrations<
+      registration<KernelName, KernelType, Dims, ReduTuple, ReduIndices,
+                   typename registered_kernel_types<
+                       KernelName, KernelType, Dims, ReduTuple,
+                       ReduIndices>::OutAccsTypeOneWG,
+                   KernelOneWGTag>,
+      registration<KernelName, KernelType, Dims, ReduTuple, ReduIndices,
+                   typename registered_kernel_types<
+                       KernelName, KernelType, Dims, ReduTuple,
+                       ReduIndices>::OutAccsTypeMultipleWG,
+                   KernelMultipleWGTag>>;
 
-    // TODO: These is only for the Main kernel; Add Aux if needed in future.
-    std::unordered_map<kernel_id, __sycl_reduction_kernel_info> Map{
-        {KernelIdOneWG,
-         std::make_pair(/*IsAuxKernel*/ false, KernelOneWGTag{})},
-        {KernelIdMultipleWG,
-         std::make_pair(/*IsAuxKernel*/ false, KernelMultipleWGTag{})}};
-    return Map;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename... Reductions, size_t... Is>
+  static std::unordered_map<kernel_id, __sycl_reduction_kernel_info>
+  get_reduction_kernel_ids_impl(
+      handler &, std::tuple<Reductions...> &,
+      std::index_sequence<Is...>) {
+    return registered_kernels<KernelName, KernelType, Dims,
+                              std::tuple<Reductions...>,
+                              std::index_sequence<Is...>>::get_kernel_ids();
   }
 
   template <typename KernelName, typename KernelType, int Dims,
@@ -3396,6 +3527,71 @@ template <> struct NDRangeReduction<reduction::strategy::multi> {
     } // end while (NWorkItems > 1)
   }
 };
+
+template <typename KernelName, typename KernelType, int Dims,
+          typename PropertiesT, typename... Reductions, size_t... Is>
+void reduCGFuncMulti(handler &CGH, KernelType KernelFunc,
+                     const nd_range<Dims> &Range, PropertiesT Properties,
+                     std::tuple<Reductions...> &ReduTuple,
+                     std::index_sequence<Is...> ReduIndices) {
+  size_t WGSize = Range.get_local_range().size();
+
+  // Split reduction sequence into two:
+  // 1) Scalar reductions
+  // 2) Array reductions
+  // This allows us to reuse the existing implementation for scalar reductions
+  // and introduce a new implementation for array reductions. Longer term it
+  // may make sense to generalize the code such that each phase below applies
+  // to all available reduction implementations -- today all reduction classes
+  // use the same privatization-based approach, so this is unnecessary.
+  IsScalarReduction ScalarPredicate;
+  auto ScalarIs = filterSequence<Reductions...>(ScalarPredicate, ReduIndices);
+
+  IsArrayReduction ArrayPredicate;
+  auto ArrayIs = filterSequence<Reductions...>(ArrayPredicate, ReduIndices);
+
+  auto LocalAccsTuple = makeReduTupleT(
+      local_accessor<typename Reductions::reducer_element_type, 1>{WGSize,
+                                                                   CGH}...);
+
+  // The type of the Out "accessor" differs between scenarios when there is just
+  // one WorkGroup and when there are multiple. Use this lambda to write the
+  // code just once.
+  auto Rest = [&](auto KernelTag, auto OutAccsTuple) {
+    auto IdentitiesTuple =
+        makeReduTupleT(std::get<Is>(ReduTuple).getIdentityContainer()...);
+    auto BOPsTuple =
+        makeReduTupleT(std::get<Is>(ReduTuple).getBinaryOperation()...);
+    std::array InitToIdentityProps{
+        std::get<Is>(ReduTuple).initializeToIdentity()...};
+
+    using Name = get_reduction_kernel_name_t<
+        reduction::MainKrn, KernelName, Dims, KernelType,
+        reduction::strategy::multi,
+        std::remove_reference_t<decltype(ReduTuple)>,
+        std::remove_reference_t<decltype(ReduIndices)>, decltype(OutAccsTuple),
+        decltype(LocalAccsTuple), decltype(IdentitiesTuple),
+        decltype(BOPsTuple), decltype(ScalarIs), decltype(ArrayIs),
+        decltype(InitToIdentityProps), decltype(KernelTag)>;
+    Name Krn(OutAccsTuple, LocalAccsTuple, IdentitiesTuple, BOPsTuple, ScalarIs,
+             ArrayIs, InitToIdentityProps, KernelFunc);
+    check_reduction_kernel_registered<
+        NDRangeReduction<reduction::strategy::multi>::registered_kernels<
+            KernelName, KernelType, Dims, std::tuple<Reductions...>,
+            std::index_sequence<Is...>>,
+        reduction_entry_point_t<KernelName, Name>>();
+    CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
+        Range, Properties, Krn);
+  };
+
+  size_t NWorkGroups = Range.get_group_range().size();
+  if (NWorkGroups == 1)
+    Rest(KernelOneWGTag{},
+         createReduOutAccs<true>(NWorkGroups, CGH, ReduTuple, ReduIndices));
+  else
+    Rest(KernelMultipleWGTag{},
+         createReduOutAccs<false>(NWorkGroups, CGH, ReduTuple, ReduIndices));
+}
 
 // Auto-dispatch. Must be the last one.
 template <> struct NDRangeReduction<reduction::strategy::auto_select> {
